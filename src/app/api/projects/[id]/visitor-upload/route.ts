@@ -6,12 +6,18 @@ import {
   updateProjectSync,
   type NewPhotoInput,
 } from "@/lib/queries";
+import { syncVisitorPhotosToDrive } from "@/lib/drive-sync";
 
 // POST /api/projects/:id/visitor-upload
 //
 // "Upload Mandiri" — visitors upload photos directly to a galeri (no login
 // required). Photos are inserted DIRECTLY into the Photo table so they
 // appear immediately in the galeri — no admin review needed.
+//
+// INSTANT DRIVE SYNC: right after the photos are stored, this route queues a
+// background task (Cloudflare waitUntil) that uploads the new visitor photos
+// to the gallery's Drive folder immediately — no more waiting for the 5-min
+// auto-sync or an admin pressing "Sync Sekarang".
 //
 // Rate limited: max photos per request (from global camera config).
 // Photos are expected to be pre-resized client-side (max 1600px, JPEG 0.82).
@@ -188,10 +194,44 @@ export async function POST(
     const newCount = project.photoCount + photoInputs.length;
     await updateProjectSync(id, newCount, new Date().toISOString());
 
+    // ── INSTANT Drive sync ──
+    // Queue a background task that uploads the freshly uploaded visitor photos
+    // to the gallery's Drive folder right away (uses the admin refresh token
+    // stored in D1). The HTTP response is NOT delayed — the upload happens
+    // after the response is sent via Cloudflare's waitUntil.
+    // Limit 5 keeps the Worker within its CPU/wall-time budget; any backlog
+    // beyond that is drained by the next upload or an admin-triggered sync.
+    let driveSyncQueued = false;
+    try {
+      const mod: any = await import("@opennextjs/cloudflare");
+      const cfCtx = mod.getCloudflareContext?.();
+      const waitUntil = cfCtx?.ctx?.waitUntil;
+      if (typeof waitUntil === "function") {
+        waitUntil(
+          syncVisitorPhotosToDrive(5)
+            .then((r) =>
+              console.log(
+                `[DriveSync] Instant sync after visitor upload: synced=${r.synced} failed=${r.failed} remaining=${r.remaining}`
+              )
+            )
+            .catch((e) =>
+              console.error(`[DriveSync] Instant sync failed: ${e?.message || e}`)
+            )
+        );
+        driveSyncQueued = true;
+      }
+    } catch (e: any) {
+      // Not running on Cloudflare (local dev) or context unavailable.
+      console.warn(
+        `[DriveSync] Instant sync not queued (${e?.message || e}) — will run on next scheduled sync.`
+      );
+    }
+
     return NextResponse.json({
       success: true,
       uploaded: photoInputs.length,
       failed: 0,
+      driveSyncQueued,
       message: `${photoInputs.length} foto berhasil diupload! Foto sudah tampil di galeri.`,
     });
   } catch (err: any) {

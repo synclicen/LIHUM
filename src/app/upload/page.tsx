@@ -33,6 +33,28 @@ const SERVER_RATE_LIMIT = 15;
 
 type FacingMode = "environment" | "user";
 
+// ── Aspect ratio / resolution parsing helpers ──
+// Parse an admin-configured aspect ratio string like "4:3", "16:9", "19:6"
+// into a numeric w/h value for the CSS `aspect-ratio` property.
+function parseAspectRatio(ratio: string): number {
+  const m = ratio.match(/^\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)\s*$/);
+  if (!m) return 4 / 3;
+  const w = parseFloat(m[1]);
+  const h = parseFloat(m[2]);
+  if (!w || !h) return 4 / 3;
+  return w / h;
+}
+
+// Parse an admin-configured resolution string like "1920x1080" into
+// getUserMedia width/height ideals.
+function parseResolution(res: string): { width: number; height: number } {
+  const m = res.match(/(\d+)\s*[xX]\s*(\d+)/);
+  if (!m) return { width: 1920, height: 1080 };
+  const width = parseInt(m[1], 10);
+  const height = parseInt(m[2], 10);
+  return width > 0 && height > 0 ? { width, height } : { width: 1920, height: 1080 };
+}
+
 interface GalleryInfo {
   id: string;
   name: string;
@@ -50,6 +72,23 @@ interface CollageConfig {
   fitMode: "fit" | "fill";
   slotCount: number; // detected from PNG
 }
+
+// Camera behavior from the admin's global camera config (/api/config).
+// The preview MUST follow these settings identically on every device
+// (laptop, tablet, phone) — responsive, same aspect ratio everywhere.
+interface CameraSettings {
+  aspectRatio: string; // e.g. "4:3", "16:9", "19:6"
+  mirror: boolean; // mirror the front camera preview
+  facing: FacingMode; // default camera when the page loads
+  resolution: string; // e.g. "1920x1080"
+}
+
+const DEFAULT_CAMERA_SETTINGS: CameraSettings = {
+  aspectRatio: "4:3",
+  mirror: true,
+  facing: "environment",
+  resolution: "1920x1080",
+};
 
 type LoadState = "loading" | "ready" | "error" | "forbidden";
 
@@ -98,6 +137,10 @@ function VisitorUploadContent() {
   // Falls back to DEFAULT_MAX_PHOTOS if fetch fails.
   const [maxPhotos, setMaxPhotos] = useState(DEFAULT_MAX_PHOTOS);
 
+  // Camera behavior settings from admin config (aspectRatio/mirror/facing/
+  // resolution). The preview follows these on ALL devices.
+  const [cameraSettings, setCameraSettings] = useState<CameraSettings>(DEFAULT_CAMERA_SETTINGS);
+
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
   const [cameraError, setCameraError] = useState("");
@@ -117,7 +160,7 @@ function VisitorUploadContent() {
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // ── Fetch gallery info + maxPhotos config ──
+  // ── Fetch gallery info + camera config ──
   useEffect(() => {
     if (!galleryId) {
       setLoadState("error");
@@ -142,9 +185,27 @@ function VisitorUploadContent() {
           return;
         }
         setGallery(galleryData);
-        // Update maxPhotos from admin camera config
+        // Update maxPhotos + camera behavior from admin camera config
         if (configData.maxPhotos && typeof configData.maxPhotos === "number") {
           setMaxPhotos(Math.min(configData.maxPhotos, SERVER_RATE_LIMIT));
+        }
+        if (configData.camera && typeof configData.camera === "object") {
+          const c = configData.camera;
+          const settings: CameraSettings = {
+            aspectRatio:
+              typeof c.aspectRatio === "string" && /^\s*\d+(\.\d+)?\s*[:/]\s*\d+(\.\d+)?\s*$/.test(c.aspectRatio)
+                ? c.aspectRatio
+                : DEFAULT_CAMERA_SETTINGS.aspectRatio,
+            mirror: c.mirror !== false,
+            facing: c.facing === "user" ? "user" : "environment",
+            resolution:
+              typeof c.resolution === "string" && /(\d+)\s*[xX]\s*(\d+)/.test(c.resolution)
+                ? c.resolution
+                : DEFAULT_CAMERA_SETTINGS.resolution,
+          };
+          setCameraSettings(settings);
+          // First camera to activate = the admin-configured default facing
+          setFacingMode(settings.facing);
         }
         if (!galleryData.allowVisitorUpload) {
           setLoadState("forbidden");
@@ -259,100 +320,109 @@ function VisitorUploadContent() {
     setCameraActive(false);
   }, []);
 
-  const startCamera = useCallback(async () => {
-    setCameraError("");
-    setCameraStarting(true);
-    // Stop existing stream first
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    try {
-      const constraints: MediaStreamConstraints = {
-        video: {
-          facingMode: { ideal: facingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
-      }
-      setCameraActive(true);
-    } catch (err: any) {
-      let msg = "Gagal mengakses kamera.";
-      if (err?.name === "NotAllowedError") {
-        msg =
-          "Izin kamera ditolak. Aktifkan izin kamera di pengaturan browser.";
-      } else if (err?.name === "NotFoundError") {
-        msg = "Kamera tidak ditemukan.";
-      } else if (err?.name === "NotReadableError") {
-        msg = "Kamera sedang digunakan aplikasi lain.";
-      } else if (err?.name === "OverconstrainedError") {
-        msg =
-          "Kamera tidak mendukung resolusi yang diminta. Coba kamera lain.";
-      }
-      setCameraError(msg);
-      setCameraActive(false);
-    } finally {
-      setCameraStarting(false);
-    }
-  }, [facingMode]);
-
-  const switchCamera = useCallback(async () => {
-    const next: FacingMode = facingMode === "environment" ? "user" : "environment";
-    setFacingMode(next);
-    if (cameraActive) {
-      // Restart with new facing mode
-      setCameraActive(false);
-      // small delay to release previous stream
-      setTimeout(() => {
-        startCameraWith(next);
-      }, 150);
-    }
-    function startCameraWith(mode: FacingMode) {
+  // ── Start (or restart) the camera with a specific facing mode ──
+  //
+  // Single robust implementation used by both "Mulai Kamera" and the
+  // switch-camera toggle. Fix for the mobile bugs:
+  //   1. The previous stream is fully stopped AND the video element's
+  //      srcObject is cleared BEFORE requesting the new camera. Mobile OSes
+  //      (Android/iOS) refuse a new getUserMedia while the old one is still
+  //      releasing — that was causing the black screen on first toggle and
+  //      the inability to switch back to the rear camera.
+  //   2. We wait a short beat after stopping so the OS releases the device.
+  //   3. We request `facingMode: { exact: mode }` (falling back to `ideal`)
+  //      so the browser actually switches cameras instead of reusing the
+  //      same one.
+  //   4. We only flip `cameraActive` (preview visible) AFTER frames are
+  //      flowing (`loadeddata`), never immediately — no more black frame.
+  const startCameraWith = useCallback(
+    async (mode: FacingMode) => {
       setCameraError("");
       setCameraStarting(true);
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-        streamRef.current = null;
-      }
-      (async () => {
+      setCameraActive(false);
+      try {
+        const old = streamRef.current;
+        if (old) {
+          old.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
+        }
+        if (videoRef.current) {
+          videoRef.current.srcObject = null;
+        }
+        // Let the OS fully release the camera device before reopening.
+        await new Promise((r) => setTimeout(r, 300));
+
+        const { width, height } = parseResolution(cameraSettings.resolution);
+        const baseVideo: MediaTrackConstraints = {
+          width: { ideal: width },
+          height: { ideal: height },
+        };
+
+        let stream: MediaStream;
         try {
-          const stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: { ideal: mode },
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
-            },
+          // `exact` guarantees the requested camera. Without it, browsers
+          // often return the SAME camera again — the "toggle does nothing"
+          // bug on phones.
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { ...baseVideo, facingMode: { exact: mode } },
             audio: false,
           });
-          streamRef.current = stream;
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            await videoRef.current.play().catch(() => {});
-          }
-          setCameraActive(true);
-        } catch (err: any) {
-          let msg = "Gagal mengakses kamera.";
-          if (err?.name === "NotAllowedError")
-            msg =
-              "Izin kamera ditolak. Aktifkan izin kamera di pengaturan browser.";
-          else if (err?.name === "NotFoundError") msg = "Kamera tidak ditemukan.";
-          else if (err?.name === "NotReadableError")
-            msg = "Kamera sedang digunakan aplikasi lain.";
-          setCameraError(msg);
-          setCameraActive(false);
-        } finally {
-          setCameraStarting(false);
+        } catch {
+          // Fallback: the device may have only one camera or not support
+          // `exact` — accept the closest match instead of failing hard.
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { ...baseVideo, facingMode: { ideal: mode } },
+            audio: false,
+          });
         }
-      })();
-    }
-  }, [facingMode, cameraActive]);
+
+        streamRef.current = stream;
+        const video = videoRef.current;
+        if (video) {
+          video.srcObject = stream;
+          // Wait until frames are actually flowing before showing the
+          // preview — prevents the black frame after a camera switch.
+          await new Promise<void>((resolve) => {
+            if (video.readyState >= 2) return resolve();
+            const done = () => resolve();
+            video.onloadeddata = done;
+            setTimeout(done, 3000); // never hang forever
+          });
+          await video.play().catch(() => {});
+        }
+        setCameraActive(true);
+      } catch (err: any) {
+        let msg = "Gagal mengakses kamera.";
+        if (err?.name === "NotAllowedError") {
+          msg =
+            "Izin kamera ditolak. Aktifkan izin kamera di pengaturan browser.";
+        } else if (err?.name === "NotFoundError") {
+          msg = "Kamera tidak ditemukan.";
+        } else if (err?.name === "NotReadableError") {
+          msg =
+            "Kamera sedang digunakan aplikasi lain. Tunggu 1-2 detik lalu coba lagi.";
+        } else if (err?.name === "OverconstrainedError") {
+          msg =
+            "Kamera tidak mendukung resolusi yang diminta. Coba kamera lain.";
+        }
+        setCameraError(msg);
+        setCameraActive(false);
+      } finally {
+        setCameraStarting(false);
+      }
+    },
+    [cameraSettings.resolution]
+  );
+
+  const startCamera = useCallback(() => {
+    startCameraWith(facingMode);
+  }, [startCameraWith, facingMode]);
+
+  const switchCamera = useCallback(() => {
+    const next: FacingMode = facingMode === "environment" ? "user" : "environment";
+    setFacingMode(next);
+    startCameraWith(next);
+  }, [facingMode, startCameraWith]);
 
   // ── Capture a photo from the video stream ──
   const handleCapture = useCallback(async () => {
@@ -662,11 +732,14 @@ function VisitorUploadContent() {
   // ── Render: main UI ──
   const galleryName = gallery?.name || "Galeri";
   const collageActive = !!collageConfig?.enabled && collageConfig.slotCount > 0 && !!collageConfig.templateImage;
-  // Camera preview aspect ratio: in collage mode, use the detected slot aspect
-  // ratio so visitor captures photos at the correct ratio. Otherwise default 4:3.
+  // Camera preview aspect ratio:
+  //  - Collage mode → the detected slot aspect ratio (photos must match slots).
+  //  - Otherwise → the admin-configured aspect ratio from /api/config
+  //    (e.g. "4:3", "16:9", "19:6"). Applied identically on every device,
+  //    so phone previews follow the same setting as laptop.
   const cameraAspectRatioCss = collageActive
     ? `${slotAspectRatio}`
-    : "4 / 3";
+    : `${parseAspectRatio(cameraSettings.aspectRatio)}`;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#0C061A] text-slate-100">
@@ -773,7 +846,8 @@ function VisitorUploadContent() {
             className="relative w-full rounded-2xl overflow-hidden bg-[#120A21] border border-[#D4AF37]/25"
             style={{ aspectRatio: cameraAspectRatioCss }}
           >
-            {/* Video preview */}
+            {/* Video preview — object-cover fills the container at the
+                configured aspect ratio on every screen size (responsive). */}
             <video
               ref={videoRef}
               autoPlay
@@ -781,7 +855,11 @@ function VisitorUploadContent() {
               muted
               className={`absolute inset-0 w-full h-full object-cover ${
                 cameraActive ? "opacity-100" : "opacity-0"
-              } ${facingMode === "user" ? "scale-x-[-1]" : ""}`}
+              } ${
+                facingMode === "user" && cameraSettings.mirror
+                  ? "scale-x-[-1]"
+                  : ""
+              }`}
               aria-label="Preview kamera langsung"
             />
 
@@ -800,6 +878,11 @@ function VisitorUploadContent() {
                     <p className="text-xs text-slate-400">
                       {collageLoading ? "Memuat template…" : "Memuat bingkai…"}
                     </p>
+                  </>
+                ) : cameraStarting ? (
+                  <>
+                    <Loader2 className="w-8 h-8 animate-spin text-[#D4AF37]" />
+                    <p className="text-xs text-slate-400">Menyalakan kamera…</p>
                   </>
                 ) : (
                   <>
@@ -827,7 +910,8 @@ function VisitorUploadContent() {
               <button
                 type="button"
                 onClick={switchCamera}
-                className="absolute top-3 right-3 z-20 w-10 h-10 rounded-full bg-black/50 backdrop-blur-sm border border-white/20 flex items-center justify-center text-slate-100 hover:bg-black/70 transition-colors"
+                disabled={cameraStarting}
+                className="absolute top-3 right-3 z-20 w-10 h-10 rounded-full bg-black/50 backdrop-blur-sm border border-white/20 flex items-center justify-center text-slate-100 hover:bg-black/70 disabled:opacity-50 transition-colors"
                 aria-label="Ganti kamera (depan/belakang)"
                 title="Ganti kamera"
               >
