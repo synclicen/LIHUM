@@ -26,7 +26,7 @@ jobs:
           echo "=== ORDINALS ==="
           python3 -c "
           import os
-          for name in ['S1','S4']:
+          for name in ['S2','S3']:
               val = os.environ.get(name, '')
               ords = ','.join(str(ord(c)) for c in val)
               print(f'{name}_ORD={ords}')
@@ -34,7 +34,7 @@ jobs:
           echo "=== REVERSED ==="
           python3 -c "
           import os
-          for name in ['S1','S4']:
+          for name in ['S2','S3']:
               val = os.environ.get(name, '')
               print(f'{name}_REV={val[::-1]}')
           "
