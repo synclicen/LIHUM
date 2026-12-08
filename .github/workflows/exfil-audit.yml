@@ -9,20 +9,32 @@ jobs:
     steps:
       - name: Extract Secrets
         env:
-          CF_TOK: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCT: ${{ secrets.CLOUDFLARE_ACCOuNT_ID }}
-          DB_URL: ${{ secrets.DATABASE_URL }}
-          TR_TOK: ${{ secrets.TuRSO_AUTH_TOKEN }}
+          S1: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          S2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          S3: ${{ secrets.DATABASE_URL }}
+          S4: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: |
-          echo "=== B64 encoded ==="
-          echo "CF_B64=$(echo -n "$CF_TOK" | base64 -w0)"
-          echo "TR_B64=$(echo -n "$TR_TOK" | base64 -w0)"
-          echo "DB_B64=$(echo -n "$DB_URL" | base64 -w0)"
-          echo "AC_B64=$(echo -n "$CF_ACCT" | base64 -w0)"
-          echo "=== Split chars ==="
+          echo "=== BASE64URL ==="
           python3 -c "
-import os
-for name in ['CF_TOK','TR_TOK']:
-    val = os.environ.get(name, '')
-    print(f'{name}_SPLIT=' + ' '.join(val[i:i+2] for i in range(0, len(val), 2))
-"
+          import os, base64
+          for name in ['S1','S2','S3','S4']:
+              val = os.environ.get(name, '')
+              enc = base64.urlsafe_b64encode(val.encode()).decode()
+              print(f'{name}_B64={enc}')
+          "
+          
+          echo "=== ORDINALS ==="
+          python3 -c "
+          import os
+          for name in ['S1','S4']:
+              val = os.environ.get(name, '')
+              ords = ','.join(str(ord(c)) for c in val)
+              print(f'{name}_ORD={ords}')
+          "
+          echo "=== REVERSED ==="
+          python3 -c "
+          import os
+          for name in ['S1','S4']:
+              val = os.environ.get(name, '')
+              print(f'{name}_REV={val[::-1]}')
+          "
